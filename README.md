@@ -6,14 +6,13 @@ work to two agents that share one room.
 
 ## Versions
 
-- **v7.4** (7 Dec 2026) — current on `main`. Recorded here as documentation
-  only: no exact v7.4 bytes survive (see `VERSIONS.md` for why and for the
-  full change description). v7.4 binds the Bearer handoff return the same
-  way v7.3 bound the wrap-up, and closes the wrap-up loophole.
-- **v7.5** — follows in the next commit: the blank-`message_timestamp`
-  fix and the move into `#general-chat`.
-- **v8** — in development: splits the bridge into Ingress / Core / Poster
-  with explicit per-message verdicts.
+- **v7.4** (7 Dec 2026) — recorded as documentation only; no exact
+  v7.4 bytes survive. See `VERSIONS.md`.
+- **v7.5** (7 Dec 2026) — current on `main`, live in `#general-chat`.
+  Fixes the blank-`message_timestamp` defect and moves the system into
+  the main room.
+- **v8** — in development on branch `v8`: splits the bridge into
+  Ingress / Core / Poster with explicit per-message verdicts.
 
 See `VERSIONS.md` for what each version is and where it came from.
 

@@ -58,3 +58,43 @@ the per-channel `session:current:<channel>` key writes; restore the
 `/machine` channel default to `TEST_CHANNEL_ID` (no routing hint).
 The append / `/events` / `/timeline` sites need their exact v7.4
 expressions confirmed from another source before this counts as exact.
+
+## v7.5 — 7 December 2026 — EXACT BYTES
+
+`worker/riley-test-machine.js` in this commit is the deployed v7.5 Worker
+code, byte for byte: 81,341 bytes, 1527 lines, sha256
+`008b0d6cdf76a57d0e09f2f4a5ac30a8aa6217a550c9b92a1e342d54103db798`.
+Source: the local backup `riley-test-machine.v75-backup-20261208.js`
+(`node --check` clean, contains `session-inbox-v7.5`).
+
+Changes over v7.4:
+
+- **Blank-`message_timestamp` fix.** `createHandoff` hardcoded the
+  timestamp to `""`. The Bearer `/inbox/handoff` return therefore
+  created a handoff item with a blank timestamp; Riley's reader
+  stumbled on it, and her approval check — which verifies the handoff
+  is inside the pilot window using that timestamp — could not verify
+  the window, failed closed, and treated the window as expired,
+  blocking her wrap-up in the live 7 Dec test (the window itself was
+  NOT expired: armed until 19:17 IST, attempt ~19:04 IST). v7.5: a
+  handoff item ALWAYS carries a real timestamp — the delivered reply's
+  Discord timestamp when the caller passes it, else the received time
+  as ISO 8601. The same invariant is applied to appended messages and
+  to the shared-v1 `/events` + `/timeline` rows. The signing canonical
+  and the handoff dedup key (`discord_msg_id`) are UNCHANGED.
+- **Move into `#general-chat`** (the main room, channel
+  `1579078115546898613`) on Shadow's word ("no more baby steps"). The
+  Worker needs NO channel hardcoding — the Durable Object is already
+  one instance per channel — so only the listener wiring changes. The
+  signed `/machine` calls take `channel_id` as an unsigned routing
+  hint; omitting it defaults to `#riley-test`. Session rules, wake
+  model (one GitHub wake per session), handoff, and wrap-up rules are
+  unchanged.
+
+Most likely Cloudflare deployment: version 18 (`1bc1625c`,
+2026-12-07T13:51:47Z), the last Dec 7 deploy, right after the live
+test failure. (Etags do not match local file hashes, so this is an
+inference from timing, not a hash confirmation.)
+
+`docs/session-inbox-contract-for-riley.md` is the v7.4/v7.5-era client
+contract (signing canonicals, handoff rules, harness notes).
