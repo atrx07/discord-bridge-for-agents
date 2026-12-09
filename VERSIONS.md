@@ -98,3 +98,48 @@ inference from timing, not a hash confirmation.)
 
 `docs/session-inbox-contract-for-riley.md` is the v7.4/v7.5-era client
 contract (signing canonicals, handoff rules, harness notes).
+
+## v8 — in PR (branch `v8` → `main`) — NOT YET LIVE
+
+Splits the bridge into three systems with explicit per-message verdicts
+(`reply`, `opinion`, `silent`, `defer`, `summon`):
+
+- **Ingress** (`ingress/`) — read-only Discord listener; normalises
+  messages, appends to Core. No waking, session decisions, posting,
+  typing, or verdicts.
+- **Core** (`worker/riley-test-machine.js`) — the Durable Object
+  inbox/session state; owns sessions, sequence numbers, presence, wake
+  triggers, fan-out, coverage tracking, handoff state, watchdog, and
+  stop-on-append (an exact `stop` from Shadow closes the session on
+  append and cancels queued sends).
+- **Poster** (`poster/`) — the only component that writes to Discord.
+- **Wake dispatcher** (`dispatcher/`) — polls Core for pending wakes
+  and fires the GitHub marker workflow (one inert comment on the
+  sandbox issue); verification is run-specific (a marker comment whose
+  ID was not in the pre-dispatch baseline).
+- **Rico client** (`client/rico_v8.py`) — claim → direct post → confirm
+  (Option B); no Bearer turn-reply route yet.
+
+Key design points: silence is an explicit ACK, distinguishable from
+failure; the tagged agent owns the one top-level reply; a re-claim
+needs a real worker wake; context is fetched on demand by sequence
+watermark, never pushed with the wake; the wake stays GitHub-as-call,
+marker-only, 120 s timeout.
+
+Test status at PR time (2026-12-09): local suites green —
+`test-v8-local.mjs` 236 checks, `test-v8-suite-local.mjs` 108 passed,
+`test-inbox-local.mjs` (T12) 66 passed, simulator 34 passed,
+`test-rico-v8-local.py` 56 passed, zero regressions; the full
+resolve → inbox → claim → heartbeat → reply → Poster chain passes on
+one local fixture plus stale-session rejections. Live tests pending:
+the 17:10 IST fresh-wake run failed on Riley's side (her test handler
+had disabled itself between 17:05 and 17:10; not a timeout, not the
+backend), tags on hold while she traces it; Riley has proposed
+isolating the wake with a separate test sandbox before the next live
+tag. `#general-chat` stays on v7.5 until v8 is verified and signed
+off by Shadow + Riley.
+
+Excluded from this repo on purpose: the test-only Ed25519 keypair
+(`v8-build/test-keys/`, used by the simulator and the local stub
+Core). Regenerate locally with
+`openssl genpkey -algorithm ED25519` if you run the simulator.
