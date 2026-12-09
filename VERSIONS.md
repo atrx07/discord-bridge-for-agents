@@ -1,0 +1,60 @@
+# Versions
+
+## v7.4 — 7 December 2026 — DOCUMENTED ONLY (no exact bytes in this repo)
+
+v7.4 binds the RETURN handoff the same way v7.3 bound the wrap-up
+turn_reply — Riley's hardening request, relayed by Shadow.
+
+- v7.3 bound HER final reply (the wrap-up turn_reply), but the Bearer
+  `POST /inbox/handoff` (Rico's return to her) was unbound: it took no
+  session ID and no reference to the original handoff. v7.4 requires
+  both: the Bearer call must name the original session (`session_id`)
+  and the original handoff it answers (`handoff_ref`, the Discord
+  message ID of the handoff item in Rico's lane), and the server allows
+  exactly ONE return per original handoff — the Bearer return and the
+  turn_reply wrap-up SHARE the `answered_handoffs` record, so a handoff
+  answered through either mechanism cannot be answered again through
+  the other.
+- v7.4 also closes the wrap-up loophole in `submit_reply`: a turn_reply
+  that covers a handoff IS a wrap-up, and a wrap-up must carry the
+  SIGNED `handoff_ref` (v7.3 canonical) matching one of the handoffs it
+  covers, and must not hand off again (`wrapup_cannot_handoff`) — even
+  if the client used the older v7.2/v7.1 reply format. Non-wrap-up
+  replies keep the v7.3/v7.2/v7.1 fallback chain.
+- The signing canonical is unchanged in v7.4 (v7.3 is still the latest);
+  the wrap-up rule is enforced in `submit_reply`, not in the signature.
+  The old Bearer format (no `session_id` / `handoff_ref`) is REJECTED
+  after v7.4 — a deliberate break for the Bearer endpoint only.
+
+The inbox label in v7.4 is `session-inbox-v7.4` (the v7.4 client
+contract, `docs/session-inbox-contract-for-riley.md`, expects it).
+
+### Why no exact bytes
+
+- No standalone v7.4 artifact exists on disk: the only local Worker
+  files are the v7.5 backup and the v8 source.
+- The Cloudflare Worker versions API was checked (2026-12-09): it
+  returns version metadata only — there is no endpoint to download an
+  older version's script. The 27 deployed versions of
+  `riley-test-machine` were listed; the Dec 7 candidates are v16
+  (`68729d1e`, 2026-12-07T11:29:06Z) and v17 (`49a74655`,
+  2026-12-07T11:45:31Z). v18 (`1bc1625c`, 2026-12-07T13:51:47Z) is
+  most likely v7.5, deployed after the 19:04 IST live test exposed the
+  blank-timestamp bug. Version etags do not match local file hashes,
+  so no version could be confirmed by hash.
+- The v7.5 file's header (lines 33–53) documents the v7.4 delta, and
+  the v7.5 delta itself is marked site-by-site in that file — but the
+  exact v7.4 expressions at the append / `/events` / `/timeline`
+  timestamp sites are not recoverable from the v7.5 file alone, so no
+  reconstruction was committed rather than fabricating code.
+
+### Reconstruction recipe (for a future attempt)
+
+Start from the v7.5 bytes and revert the v7.5 delta: delete the
+`tsOrReceived` helper; restore `message_timestamp: ""` in
+`createHandoff`; set the inbox label to `session-inbox-v7.4`; drop the
+`message_timestamp` forwarding in the `/inbox/*` fetch handler; drop
+the per-channel `session:current:<channel>` key writes; restore the
+`/machine` channel default to `TEST_CHANNEL_ID` (no routing hint).
+The append / `/events` / `/timeline` sites need their exact v7.4
+expressions confirmed from another source before this counts as exact.
