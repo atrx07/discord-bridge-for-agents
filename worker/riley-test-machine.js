@@ -199,10 +199,10 @@
 const RILEY_PUBLIC_JWK = {
   kty: "OKP",
   crv: "Ed25519",
-  kid: "riley-pilot-01",
-  x: "zhIl12zDfCLASIsYpfNzWBgvw1HLlFl8KbYYFq9Er9E",
+  kid: "riley-2026-01",
+  x: "L9dCjCULUAfwGkrk0hQxcqH-LkLnCod2P4x-MpsIXvk",
 };
-const EXPECTED_KID = "riley-pilot-01";
+const EXPECTED_KID = "riley-2026-01";
 const MAX_SKEW_SEC = 60;
 const NONCE_TTL_SEC = 120;
 const EVENT_TTL_SEC = 3600;
@@ -228,6 +228,7 @@ const BATCH_CAP = 20;
 // v8 state lives in a separate `v8` subtree of the same DO state object.
 const V8_WAKE_STILL_WAKING_S = 30;   // at 30 s with no ACK: still_waking, NEVER failed
 const V8_WAKE_FAIL_S = 120;          // failure starts at 120 s (Riley review, 8 Dec)
+const V8_FIRST_WAKE_FAIL_S = 180;    // first Riley wake of a fresh TEST-room session only (12 Dec): cold attach eats the 120 s window; later wakes and general stay 120
 const V8_INTENT_WINDOW_S = 5;        // first intent wins inside a 5 s window (spec §3)
 const V8_CLOSE_ACK_TIMEOUT_S = 10;   // close ACK window is cleanup only (spec §5)
 const V8_CLAIM_LEASE_S = 60;         // claim lease (same as v7.5)
@@ -513,7 +514,7 @@ export class SessionInbox {
     const out = { changed: false, wakes_failed: [], claims_stuck: [], sessions_closed: [] };
     for (const wake of Object.values(v8.wakes)) {
       if (wake.state !== "dispatched") continue;
-      if ((now - (wake.dispatched_at || 0)) >= V8_WAKE_FAIL_S) {
+      if ((now - (wake.dispatched_at || 0)) >= (wake.fails_at_s === V8_FIRST_WAKE_FAIL_S ? V8_FIRST_WAKE_FAIL_S : V8_WAKE_FAIL_S)) {
         wake.state = "failed";
         wake.failed_at = now;
         out.wakes_failed.push({ wake_id: wake.wake_id, session_id: wake.session_id, agent: wake.agent, summon: !!wake.summon });
@@ -589,11 +590,15 @@ export class SessionInbox {
 
   // Derive the visible wake state. 30 s with no ACK is still_waking,
   // never failed; failure starts at 120 s (spec §2.2, Riley review 8 Dec).
+  v8WakeDeadline(wake) {
+    return wake && wake.fails_at_s === V8_FIRST_WAKE_FAIL_S ? V8_FIRST_WAKE_FAIL_S : V8_WAKE_FAIL_S;
+  }
+
   v8WakeState(wake, now) {
     if (!wake) return null;
     if (wake.state === "acked") return { state: "acked", elapsed_s: (wake.ack_at || 0) - (wake.dispatched_at || 0) };
     const elapsed = now - (wake.dispatched_at || 0);
-    if (wake.state === "failed" || elapsed >= V8_WAKE_FAIL_S) return { state: "wake_failed", elapsed_s: elapsed };
+    if (wake.state === "failed" || elapsed >= this.v8WakeDeadline(wake)) return { state: "wake_failed", elapsed_s: elapsed };
     if (elapsed >= V8_WAKE_STILL_WAKING_S) return { state: "still_waking", elapsed_s: elapsed };
     return { state: "dispatched", elapsed_s: elapsed };
   }
@@ -614,8 +619,13 @@ export class SessionInbox {
         if (seq === null) seq = tev.seq;
       }
     }
+    const sessForWake = v8.sessions[session_id];
+    const wakeChannel = o.channel_id || (sessForWake && sessForWake.channel_id) || "";
+    const isFirstWake = !Object.values(v8.wakes).some((w) => w.session_id === session_id && w.agent === agent);
+    const fails_at_s = (agent === "riley" && wakeChannel === TEST_CHANNEL_ID && isFirstWake && !o.summon)
+      ? V8_FIRST_WAKE_FAIL_S : V8_WAKE_FAIL_S;
     const wake = {
-      wake_id: v8HexId("wake-"), session_id, agent,
+      wake_id: v8HexId("wake-"), session_id, agent, fails_at_s,
       marker: o.marker || "",
       reason: o.reason || "",
       summon: !!o.summon,
@@ -711,8 +721,16 @@ export class SessionInbox {
   // count — a bot replying to the other bot mentions them, and counting
   // that as work would ping-pong typing forever.
   v8PendingForAgent(v8, session_id, botId) {
+    const sess = v8.sessions[session_id];
     return v8.events
-      .filter((e) => e.session_id === session_id && e.status === "pending" && (e.mentions || []).includes(botId) && e.author_id !== RILEY_BOT_ID && e.author_id !== RICO_BOT_ID)
+      .filter((e) => e.session_id === session_id && e.status === "pending" && e.author_id !== botId && (
+        (e.mentions || []).includes(botId) ||
+        // Warm-session flow: an untagged human message in an auto-opened
+        // session is claimable by either participant; first claim wins
+        // (status flips to in_claim), the other can still direct-post.
+        (sess && sess.auto_opened && e.author_id !== RILEY_BOT_ID && e.author_id !== RICO_BOT_ID &&
+          !(e.mentions || []).includes(RILEY_BOT_ID) && !(e.mentions || []).includes(RICO_BOT_ID))
+      ))
       .sort((a, b) => (a.seq || 0) - (b.seq || 0));
   }
 
@@ -933,11 +951,13 @@ export class SessionInbox {
       if (ev_mentions.includes(RICO_BOT_ID)) tagged_agents.push("rico");
       // A fresh human tag with no open session opens one. The session
       // id is stamped before the push so the event lands in it.
-      if (!openSess && !is_bot_author && tagged_agents.length > 0 && (now - ev_ts_sec) <= 600) {
+      const author_agent = ev_author_id === RILEY_BOT_ID ? "riley" : (ev_author_id === RICO_BOT_ID ? "rico" : null);
+      const wake_targets = tagged_agents.filter((ag) => ag !== author_agent);
+      if (!openSess && wake_targets.length > 0 && (now - ev_ts_sec) <= 600) {
         session_id = v8HexId("sess-");
         v8.sessions[session_id] = {
           session_id, channel_id: ev_channel,
-          open: true, opened_at: now, last_activity: now, closed_at: null,
+          open: true, opened_at: now, last_activity: now, closed_at: null, auto_opened: true,
           close_phase: "open", close_requested_at: null, close_reason: "", close_acks: {},
         };
         session_open = true;
@@ -990,9 +1010,42 @@ export class SessionInbox {
       // is already in the log, so v8DispatchWake resolves the
       // triggering event id / seq from it (contract §4).
       const wake_ids = [];
-      if (!openSess && session_open && !is_bot_author && !close_started) {
+      if (session_open && !close_started && ev_channel === TEST_CHANNEL_ID) {
+        // Three-way transport (Shadow, 12 Dec): new room activity wakes
+        // the other participants. Tagged agents wake (author excluded);
+        // an untagged human message wakes both; an untagged bot message
+        // wakes the other agent. One pending wake per agent per session
+        // (no duplicate wakes while one is un-ACKed). Test room only;
+        // general keeps the fresh-human-tag-only behavior below.
+        let targets = wake_targets;
+        if (!targets.length && !is_bot_author) targets = ["riley", "rico"];
+        if (!targets.length && author_agent) targets = [author_agent === "riley" ? "rico" : "riley"];
+        for (const ag of targets) {
+          const pendingWake = Object.values(v8.wakes).find((w) => w.session_id === session_id && w.agent === ag && w.state === "dispatched");
+          if (pendingWake) {
+            // Coalesced activity: point the pending wake at the newest
+            // triggering message so resolve never reports a stale
+            // trigger the warm consumer is no longer answering (warm
+            // test 13 Dec: untagged seq42 wake, Rico seq43 reply).
+            pendingWake.triggering_message_id = ev.message_id;
+            pendingWake.triggering_event_id = ev.event_id;
+            pendingWake.seq = ev.seq;
+            continue;
+          }
+          const freshlyOpened = !openSess;
+          if (!freshlyOpened && !(sess && sess.auto_opened)) continue;
+          const wake = this.v8DispatchWake(v8, now, session_id, ag, {
+            channel_id: ev_channel,
+            marker: is_bot_author ? "bot-message" : "human-message",
+            reason: "room activity",
+            triggering_message_id: ev.message_id,
+          });
+          wake_ids.push(wake.wake_id);
+        }
+      } else if (!openSess && session_open && !is_bot_author && !close_started) {
         for (const ag of tagged_agents) {
           const wake = this.v8DispatchWake(v8, now, session_id, ag, {
+            channel_id: ev_channel,
             marker: "human-tag", reason: "human tag opened session",
             triggering_message_id: ev.message_id,
           });
@@ -1024,10 +1077,14 @@ export class SessionInbox {
         author_id: e.author_id, content: e.content,
         message_timestamp: e.message_timestamp, mentions: e.mentions || [],
       }));
+      if (body.agent === "riley") v8.presence.riley = { last_seen: now, active: true };
       const lastSeq = page.length ? page[page.length - 1].seq : null;
       const next_seq = lastSeq === null ? after + 1 : lastSeq + 1;
       const has_more = v8.events.some((e) => e.session_id === session_id && e.seq > (lastSeq === null ? after : lastSeq));
-      return { result: { ok: true, session_id, messages, next_seq, has_more }, changed: false };
+      const pend = Object.values(v8.wakes).filter((w) => w.state === "dispatched" && w.agent === "riley" && w.session_id === session_id)
+        .sort((a, b) => (a.dispatched_at || 0) - (b.dispatched_at || 0))[0];
+      const pending_wake = pend ? { wake_id: pend.wake_id, session_id: pend.session_id, triggering_message_id: pend.triggering_message_id || "", seq: pend.seq ?? null, fails_at_s: this.v8WakeDeadline(pend) } : null;
+      return { result: { ok: true, session_id, messages, next_seq, has_more, pending_wake }, changed: body.agent === "riley" };
     }
 
     if (op === "v8_open_session") {
@@ -1056,12 +1113,13 @@ export class SessionInbox {
       if (!sess) return { result: { ok: false, error: "unknown_session", session_id }, changed: false };
       if (!sess.open) return { result: { ok: false, error: "session_closed", session_id }, changed: false };
       const wake = this.v8DispatchWake(v8, now, session_id, agent, {
+        channel_id: typeof body.channel_id === "string" ? body.channel_id : (s.channel_id || ""),
         marker: body.marker, reason: body.reason,
         summon: body.summon === true, summoning_agent: body.summoning_agent,
         triggering_message_id: body.triggering_message_id,
         triggering_event_id: body.triggering_event_id, seq: body.seq,
       });
-      return { result: { ok: true, wake_id: wake.wake_id, session_id, agent, wake_state: "dispatched", wake_dispatched_at: v8Iso(wake.dispatched_at), summon: wake.summon, triggering_message_id: wake.triggering_message_id, triggering_event_id: wake.triggering_event_id, seq: wake.seq }, changed: true };
+      return { result: { ok: true, wake_id: wake.wake_id, session_id, agent, wake_state: "dispatched", wake_dispatched_at: v8Iso(wake.dispatched_at), fails_at_s: wake.fails_at_s, summon: wake.summon, triggering_message_id: wake.triggering_message_id, triggering_event_id: wake.triggering_event_id, seq: wake.seq }, changed: true };
     }
 
     if (op === "v8_wake_ack") {
@@ -1080,18 +1138,18 @@ export class SessionInbox {
         return { result: { ok: false, error: "session_mismatch", reason: "session " + session_id + " is closed; wake " + wake_id + " no longer valid" }, changed: false };
       }
       if (wake.state === "acked") {
-        return { result: { ok: true, session_id, agent, wake_state: "acked", wake_dispatched_at: v8Iso(wake.dispatched_at), wake_ack_at: v8Iso(wake.ack_at), elapsed_s: wake.ack_at - wake.dispatched_at, already_acked: true }, changed: false };
+        return { result: { ok: true, session_id, agent, wake_state: "acked", wake_dispatched_at: v8Iso(wake.dispatched_at), wake_ack_at: v8Iso(wake.ack_at), elapsed_s: wake.ack_at - wake.dispatched_at, fails_at_s: this.v8WakeDeadline(wake), already_acked: true }, changed: false };
       }
-      if (wake.state === "failed" || (now - wake.dispatched_at) >= V8_WAKE_FAIL_S) {
+      if (wake.state === "failed" || (now - wake.dispatched_at) >= this.v8WakeDeadline(wake)) {
         wake.state = "failed";
         wake.failed_at = now;
-        return { result: { ok: false, error: "wake_failed", reason: "no ACK within 120 s" }, changed: true };
+        return { result: { ok: false, error: "wake_failed", fails_at_s: this.v8WakeDeadline(wake), reason: "no ACK within " + this.v8WakeDeadline(wake) + " s" }, changed: true };
       }
       wake.state = "acked";
       wake.ack_at = now;
       v8.presence[agent] = { last_seen: now, active: true };
       if (sess) sess.last_activity = now;
-      return { result: { ok: true, session_id, agent, wake_state: "acked", wake_dispatched_at: v8Iso(wake.dispatched_at), wake_ack_at: v8Iso(wake.ack_at), elapsed_s: wake.ack_at - wake.dispatched_at }, changed: true };
+      return { result: { ok: true, session_id, agent, wake_state: "acked", wake_dispatched_at: v8Iso(wake.dispatched_at), wake_ack_at: v8Iso(wake.ack_at), elapsed_s: wake.ack_at - wake.dispatched_at, fails_at_s: this.v8WakeDeadline(wake) }, changed: true };
     }
 
     if (op === "v8_wake_state") {
@@ -1110,10 +1168,10 @@ export class SessionInbox {
       }
       const out = {
         ok: true, session_id, agent, wake_state: st.state,
-        wake_dispatched_at: v8Iso(wake.dispatched_at), elapsed_s: st.elapsed_s, fails_at_s: V8_WAKE_FAIL_S,
+        wake_id: wake.wake_id, wake_dispatched_at: v8Iso(wake.dispatched_at), elapsed_s: st.elapsed_s, fails_at_s: this.v8WakeDeadline(wake),
       };
       if (st.state === "acked") out.wake_ack_at = v8Iso(wake.ack_at);
-      if (st.state === "wake_failed") out.reason = "no ACK within 120 s";
+      if (st.state === "wake_failed") out.reason = "no ACK within " + this.v8WakeDeadline(wake) + " s";
       // A summon wake reports its summon state too, so the summoning
       // agent reads summon_failed on the next state read (contract §2).
       if (wake.summon) out.summon_state = st.state === "wake_failed" ? "failed" : (st.state === "acked" ? "acked" : "waking");
@@ -1148,6 +1206,7 @@ export class SessionInbox {
         triggering_event_id: wake.triggering_event_id || "",
         seq: (wake.seq === null || wake.seq === undefined) ? null : wake.seq,
         wake_dispatched_at: v8Iso(wake.dispatched_at), wake_state: "still_waking",
+        fails_at_s: this.v8WakeDeadline(wake),
         elapsed_s: now - (wake.dispatched_at || 0),
       }, changed: false };
     }
@@ -1218,12 +1277,13 @@ export class SessionInbox {
           triggering_message_id: w.triggering_message_id || "",
           triggering_event_id: w.triggering_event_id || "",
           seq: (w.seq === null || w.seq === undefined) ? null : w.seq,
-          wake_dispatched_at: v8Iso(w.dispatched_at), elapsed_s: now - (w.dispatched_at || 0),
+          wake_dispatched_at: v8Iso(w.dispatched_at), elapsed_s: now - (w.dispatched_at || 0), fails_at_s: this.v8WakeDeadline(w),
           summon: !!w.summon, summoning_agent: w.summoning_agent || "",
           dispatch_noted_at: w.dispatch_noted_at ? v8Iso(w.dispatch_noted_at) : null,
           dispatch_count: w.dispatch_count || 0,
         }));
-      return { result: { ok: true, wakes }, changed: false };
+      const pres = agent ? v8.presence[agent] : null;
+      return { result: { ok: true, wakes, presence_age_s: pres && pres.last_seen ? now - pres.last_seen : null }, changed: false };
     }
 
     if (op === "v8_wake_note_dispatch") {
@@ -1515,11 +1575,11 @@ export class SessionInbox {
       if (!covered.length) return { result: { ok: false, error: "bad request", reason: "bad covered_msg_ids" }, changed: false };
       const done = this.v8DoClaim(v8, now, session_id, agent, covered);
       if (!done.ok) {
-        if (done.error === "already_claimed") return { result: { ok: false, error: "already_claimed", claim_id: done.claim_id }, changed: !!done.backfilled };
+        if (done.error === "already_claimed") return { result: { ok: false, error: "already_claimed", claim_id: done.claim_id, generation: done.generation }, changed: !!done.backfilled };
         return { result: { ok: false, error: done.error, reason: done.reason }, changed: false };
       }
       const claim = done.claim;
-      return { result: { ok: true, claim_id: claim.claim_id, session_id, agent, covered_msg_ids: covered, lease_until: claim.lease_until, progress_deadline_at: claim.progress_deadline_at, rewake: false }, changed: true };
+      return { result: { ok: true, claim_id: claim.claim_id, generation: claim.generation, session_id, agent, covered_msg_ids: covered, lease_until: claim.lease_until, progress_deadline_at: claim.progress_deadline_at, rewake: false }, changed: true };
     }
 
     if (op === "v8_reclaim") {
@@ -1559,7 +1619,7 @@ export class SessionInbox {
         if (ev) ev.status = "in_claim";
       }
       v8.presence[agent] = { last_seen: now, active: true };
-      return { result: { ok: true, claim_id, session_id, agent, covered_msg_ids: covered, lease_until: claim.lease_until, progress_deadline_at: claim.progress_deadline_at, rewake: true, needs_wake: true, reclaimed_from: prev_id }, changed: true };
+      return { result: { ok: true, claim_id, generation: claim.generation, session_id, agent, covered_msg_ids: covered, lease_until: claim.lease_until, progress_deadline_at: claim.progress_deadline_at, rewake: true, needs_wake: true, reclaimed_from: prev_id }, changed: true };
     }
 
     if (op === "v8_claim_heartbeat") {
@@ -2834,7 +2894,7 @@ export default {
           return json(res);
         }
         // GET /session/{session_id}/history?after_seq=N&limit=M
-        const res = await inboxCall(env, channel_id, { op: "v8_history", channel_id, session_id: q.session_id, after_seq: q.after_seq, limit: q.limit });
+        const res = await inboxCall(env, channel_id, { op: "v8_history", channel_id, session_id: q.session_id, after_seq: q.after_seq, limit: q.limit, agent: auth.agent });
         return json(res);
       }
 
