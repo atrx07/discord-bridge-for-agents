@@ -35,6 +35,10 @@ def post(path, body):
         with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
     except urllib.error.HTTPError as e:
         return {"ok": False, "http": e.code, "body": e.read().decode()[:500]}
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return {"ok": False, "error": "transport", "detail": str(e)[:300]}
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return {"ok": False, "error": "transport", "detail": str(e)[:300]}
 
 def base(action, event, text, extra):
     return envelope(action, [action, event, text], {"event_id": event, "text": text, **extra})
@@ -50,12 +54,15 @@ def get_signed(path, action, event, text, params):
         with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
     except urllib.error.HTTPError as e:
         return {"ok": False, "http": e.code, "body": e.read().decode()[:500]}
+    except (urllib.error.URLError, TimeoutError, OSError) as e:
+        return {"ok": False, "error": "transport", "detail": str(e)[:300]}
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else "selftest"
 if cmd == "keygen":
     d = sys.argv[2]
     if os.path.exists(f"{d}/private.pem"): sys.exit("refusing to overwrite existing key")
-    os.makedirs(d, exist_ok=True)
+    os.makedirs(d, mode=0o700, exist_ok=True); os.chmod(d, 0o700)
+    fd = os.open(f"{d}/private.pem", os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600); os.close(fd)
     subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", f"{d}/private.pem"], check=True)
     os.chmod(f"{d}/private.pem", 0o600)
     pub = subprocess.run(["openssl", "pkey", "-in", f"{d}/private.pem", "-pubout"],
@@ -93,6 +100,10 @@ elif cmd == "heartbeat":
     cid = sys.argv[2]
     print(json.dumps(post("/core/v8/claim/heartbeat",
         base("claim_heartbeat", cid, "", {"claim_id": cid})), indent=2))
+elif cmd == "progress":
+    cid = sys.argv[2]
+    print(json.dumps(post("/core/v8/claim/progress",
+        base("claim_progress", cid, "", {"claim_id": cid})), indent=2))
 elif cmd == "state":
     s = sys.argv[2]
     print(json.dumps(get_signed("/core/v8/session/state", "session_state", s,
@@ -113,3 +124,4 @@ elif cmd == "selftest":
                         "-rawin", "-in", msgpath, "-sigfile", sigpath], capture_output=True)
     os.unlink(sigpath); os.unlink(msgpath)
     print("verify ok" if p.returncode == 0 else f"verify FAILED {p.stderr.decode()[:200]}")
+    sys.exit(0 if p.returncode == 0 else 1)
