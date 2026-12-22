@@ -5,22 +5,26 @@ Commands: keygen <dir> | resolve | ack <wake> <session> | history <session> [aft
           claim <session> <msg_id...> | reply <claim> <session> <gen> <text> <msg_id...>
           status <post_intent_id> | selftest
 Signing: Ed25519 via openssl pkeyutl -rawin. Canonicals per core-client-contract-final.md §2."""
-import base64, json, os, secrets, subprocess, sys, time, urllib.request
+import base64, json, os, secrets, subprocess, sys, tempfile, time, urllib.parse, urllib.request
 BASE = "https://riley-test-machine.arppithandrewsee.workers.dev"
 CH = "1579231795344314450"
 KID = os.environ.get("RILEY_KID", "riley-2026-01")
 KEY = os.environ.get("RILEY_KEY", "")
 
 def sign(canonical):
-    open("/tmp/riley-sign-input.txt", "w").write(canonical)
-    p = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", KEY, "-rawin",
-                        "-in", "/tmp/riley-sign-input.txt"], capture_output=True)
+    fd, path = tempfile.mkstemp(prefix="riley-sign-")
+    try:
+        os.write(fd, canonical.encode()); os.close(fd)
+        p = subprocess.run(["openssl", "pkeyutl", "-sign", "-inkey", KEY, "-rawin",
+                            "-in", path], capture_output=True)
+    finally:
+        os.unlink(path)
     if p.returncode: raise RuntimeError(p.stderr.decode()[:300])
-    return base64.b64encode(p.stdout).decode()
+    return base64.urlsafe_b64encode(p.stdout).decode().rstrip("=")
 
 def envelope(action, canonical_tail, extra):
     ts = str(int(time.time())); nonce = secrets.token_hex(16)
-    body = {"kid": KID, "ts": ts, "nonce": nonce, "action": action, **extra}
+    body = {"kid": KID, "ts": ts, "nonce": nonce, "action": action, "agent": "riley", "channel_id": CH, **extra}
     body["sig"] = sign("\n".join([KID, ts, nonce] + canonical_tail))
     return body
 
@@ -33,11 +37,25 @@ def post(path, body):
         return {"ok": False, "http": e.code, "body": e.read().decode()[:500]}
 
 def base(action, event, text, extra):
-    return envelope(action, [action, event, text], extra)
+    return envelope(action, [action, event, text], {"event_id": event, "text": text, **extra})
+
+def get_signed(path, action, event, text, params):
+    ts = str(int(time.time())); nonce = secrets.token_hex(16)
+    sig = sign("\n".join([KID, ts, nonce, action, event, text]))
+    q = urllib.parse.urlencode({**params, "kid": KID, "ts": ts, "nonce": nonce,
+                                "sig": sig, "agent": "riley", "channel_id": CH})
+    req = urllib.request.Request(BASE + path + "?" + q,
+        headers={"User-Agent": "Riley-Min-Client/1.0"})
+    try:
+        with urllib.request.urlopen(req, timeout=30) as r: return json.loads(r.read())
+    except urllib.error.HTTPError as e:
+        return {"ok": False, "http": e.code, "body": e.read().decode()[:500]}
 
 cmd = sys.argv[1] if len(sys.argv) > 1 else "selftest"
 if cmd == "keygen":
-    d = sys.argv[2]; os.makedirs(d, exist_ok=True)
+    d = sys.argv[2]
+    if os.path.exists(f"{d}/private.pem"): sys.exit("refusing to overwrite existing key")
+    os.makedirs(d, exist_ok=True)
     subprocess.run(["openssl", "genpkey", "-algorithm", "ED25519", "-out", f"{d}/private.pem"], check=True)
     os.chmod(f"{d}/private.pem", 0o600)
     pub = subprocess.run(["openssl", "pkey", "-in", f"{d}/private.pem", "-pubout"],
@@ -53,8 +71,8 @@ elif cmd == "ack":
         envelope("wake_ack", ["wake_ack", w, s], {"wake_id": w, "session_id": s})), indent=2))
 elif cmd == "history":
     s = sys.argv[2]; after = sys.argv[3] if len(sys.argv) > 3 else "0"
-    print(json.dumps(post(f"/session/{s}/history?after_seq={after}&limit=50",
-        base("history", s, f"{after}:50", {"session_id": s})), indent=2))
+    print(json.dumps(get_signed(f"/session/{s}/history", "history", s,
+        f"{after}:50", {"after_seq": after, "limit": "50"}), indent=2))
 elif cmd == "claim":
     s, ids = sys.argv[2], sys.argv[3:]
     print(json.dumps(post("/core/v8/claim",
@@ -69,16 +87,29 @@ elif cmd == "reply":
     print(json.dumps(post("/machine", body), indent=2))
 elif cmd == "status":
     pid = sys.argv[2]
-    print(json.dumps(post("/core/v8/post/status",
-        base("post_status", pid, "", {"post_intent_id": pid})), indent=2))
+    print(json.dumps(get_signed("/core/v8/post/status", "post_status", pid,
+        "", {"post_intent_id": pid}), indent=2))
+elif cmd == "heartbeat":
+    cid = sys.argv[2]
+    print(json.dumps(post("/core/v8/claim/heartbeat",
+        base("claim_heartbeat", cid, "", {"claim_id": cid})), indent=2))
+elif cmd == "state":
+    s = sys.argv[2]
+    print(json.dumps(get_signed("/core/v8/session/state", "session_state", s,
+        "", {"session_id": s}), indent=2))
+elif cmd == "close-ack":
+    s, cid = sys.argv[2], sys.argv[3]
+    print(json.dumps(post("/core/v8/session/close-ack",
+        envelope("close_ack", ["close_ack", s, cid],
+                 {"session_id": s, "close_id": cid})), indent=2))
 elif cmd == "selftest":
     # offline: sign + verify with public key, no network
     msg = "offline-selftest"
-    sig = base64.b64decode(sign(msg))
-    open("/tmp/riley-selftest.sig", "wb").write(sig)
+    sig = base64.urlsafe_b64decode(sign(msg) + "==")
+    fd, sigpath = tempfile.mkstemp(prefix="riley-sig-"); os.write(fd, sig); os.close(fd)
     pub = os.environ["RILEY_PUB"]
-    open("/tmp/riley-sign-input.txt", "w").write(msg)
+    fd, msgpath = tempfile.mkstemp(prefix="riley-msg-"); os.write(fd, msg.encode()); os.close(fd)
     p = subprocess.run(["openssl", "pkeyutl", "-verify", "-pubin", "-inkey", pub,
-                        "-rawin", "-in", "/tmp/riley-sign-input.txt",
-                        "-sigfile", "/tmp/riley-selftest.sig"], capture_output=True)
+                        "-rawin", "-in", msgpath, "-sigfile", sigpath], capture_output=True)
+    os.unlink(sigpath); os.unlink(msgpath)
     print("verify ok" if p.returncode == 0 else f"verify FAILED {p.stderr.decode()[:200]}")
