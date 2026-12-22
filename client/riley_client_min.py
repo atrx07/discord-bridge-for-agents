@@ -24,7 +24,7 @@ def sign(canonical):
 
 def envelope(action, canonical_tail, extra):
     ts = str(int(time.time())); nonce = secrets.token_hex(16)
-    body = {"kid": KID, "ts": ts, "nonce": nonce, "action": action, "agent": "riley", "channel_id": CH, **extra}
+    body = {"kid": KID, "ts": int(ts), "nonce": nonce, "action": action, "agent": "riley", "channel_id": CH, **extra}
     body["sig"] = sign("\n".join([KID, ts, nonce] + canonical_tail))
     return body
 
@@ -88,7 +88,7 @@ elif cmd == "reply":
     claim, s, gen, text, ids = sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], sys.argv[6:]
     csv = ",".join(sorted(ids))
     body = envelope("turn_reply", ["turn_reply", claim, text, csv, gen, "", s, ""],
-        {"turn_id": claim, "reply_text": text, "covered_msg_ids": ids,
+        {"turn_id": claim, "event_id": claim, "text": text, "reply_text": text, "covered_msg_ids": ids,
          "generation": int(gen), "handoff_to": "", "session_id": s, "handoff_ref": "",
          "channel_id": CH})
     print(json.dumps(post("/machine", body), indent=2))
@@ -96,6 +96,9 @@ elif cmd == "status":
     pid = sys.argv[2]
     print(json.dumps(get_signed("/core/v8/post/status", "post_status", pid,
         "", {"post_intent_id": pid}), indent=2))
+elif cmd == "inbox":
+    print(json.dumps(post("/machine",
+        base("inbox", "", "", {"channel_id": CH})), indent=2))
 elif cmd == "heartbeat":
     cid = sys.argv[2]
     print(json.dumps(post("/core/v8/claim/heartbeat",
