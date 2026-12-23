@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "id": "discord-lane-health",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/discord-lane-health.sh",
+  "prompt": "Blair's Discord lane health watch fired: the discord-room wake lane looks down (payload has last_ok_age_secs and hook_enabled). Read ~/workspace/discord/RUNBOOK.md. Restore it: if the discord-room hook is disabled, re-enable it (hooks tools if available, otherwise hand the exact action to the delivery chat in your summary); run python3 ~/workspace/discord/listener.py --once and verify ~/workspace/discord/state.json last_ok_at advances to fresh (<30s). Inspect ~/workspace/discord/listener.log if it does not. Never post to Discord from this job, never touch #general-chat. Report in your summary: what was down, what you restored, verification numbers, or exactly what remains broken. No triangle signature.",
+  "poll_interval_secs": 5,
+  "script_timeout_secs": 600,
+  "delivery": {
+    "surface": "side_chat",
+    "to": "<discord-bridge-side-chat-id>"
+  },
+  "presentation_locale": "en-US",
+  "created_at_ms": 1797931068597,
+  "updated_at_ms": 1797931082568
+}

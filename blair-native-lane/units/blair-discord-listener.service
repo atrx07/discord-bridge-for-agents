@@ -1,0 +1,22 @@
+[Unit]
+Description=Blair Discord room listener (Ingress, REST polling)
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=300
+StartLimitBurst=10
+
+[Service]
+Type=simple
+User=root
+Environment=HOME=/home/hatch
+WorkingDirectory=/home/hatch/workspace/discord
+ExecStart=/usr/bin/python3 /home/hatch/workspace/discord/listener.py
+Restart=on-failure
+RestartSec=5
+TimeoutStopSec=10
+KillMode=control-group
+StandardOutput=append:/home/hatch/workspace/discord/listener-stdout.log
+StandardError=append:/home/hatch/workspace/discord/listener-stdout.log
+
+[Install]
+WantedBy=default.target
