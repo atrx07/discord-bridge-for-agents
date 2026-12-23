@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "id": "discord-mention-watch",
+  "enabled": true,
+  "script_path": "~/hooks/scripts/discord-mention-watch.sh",
+  "prompt": "You are a bridge, not a responder. You were woken by Discord room events; the payload is a JSON array in order. room_message events carry id, channel_id, message_id, author, author_id, content, mentions, message_timestamp, session_id. Copy the whole list into your execute summary so the main agent (Rico herself, full memory and judgment — Discord is just another client) can decide reply vs silence and post in-room directly. Do not reply in Discord, do not decide, do not call tools. Legacy v8_wake events carry no content; copy them as-is.",
+  "poll_interval_secs": 5,
+  "script_timeout_secs": 600,
+  "delivery": {
+    "surface": "side_chat",
+    "to": "<DELIVERY_CHAT_ID>"
+  },
+  "presentation_locale": "en-US",
+  "created_at_ms": 1796560127967,
+  "updated_at_ms": 1797920120065
+}
